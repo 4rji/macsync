@@ -2,12 +2,25 @@
 # Builds build/MacSync.app (ad-hoc signed).
 set -euo pipefail
 cd "$(dirname "$0")"
-export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
-swift build -c release
+if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]]; then
+  export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+fi
+
+set -- -c release
+# The Command Line Tools' macOS 27 SDK exposes @State as a macro but lacks its plugin.
+if [[ -z "${SDKROOT:-}" && "${DEVELOPER_DIR:-$(xcode-select -p)}" == */CommandLineTools &&
+      "$(xcrun --sdk macosx --show-sdk-version)" == 27.* ]]; then
+  if sdk_path="$(xcrun --sdk macosx26.5 --show-sdk-path 2>/dev/null)"; then
+    set -- "$@" --sdk "$sdk_path"
+  fi
+fi
+
+swift build "$@"
+BIN_DIR="$(swift build "$@" --show-bin-path)"
 APP=build/MacSync.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/release/MacSync "$APP/Contents/MacOS/MacSync"
+cp "$BIN_DIR/MacSync" "$APP/Contents/MacOS/MacSync"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
