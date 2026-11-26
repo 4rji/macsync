@@ -8,24 +8,9 @@ struct ContentView: View {
     @EnvironmentObject var engine: SyncEngine
     @State private var tab: Tab = .routes
     @State private var credHost: SSHHost?
-    @State private var showConfirm = false
-    @State private var pendingRoutes: [UUID] = []
-    @State private var pendingNodes: [String] = []
     @State private var query = ""
     @State private var filter: NodeFilter = .all
     @FocusState private var searchFocused: Bool
-
-    /// Gate for every sync action: real --delete runs need explicit confirmation.
-    private func request(routes: [UUID], nodes: [String], dry: Bool = false) {
-        guard !routes.isEmpty, !nodes.isEmpty || !engine.needsNodes(routes) else { return }
-        if !dry && engine.settings.deleteExtra && !engine.settings.dryRun {
-            pendingRoutes = routes
-            pendingNodes = nodes
-            showConfirm = true
-        } else {
-            engine.sync(routes: routes, nodes: nodes, dry: dry ? true : nil)
-        }
-    }
 
     var body: some View {
         ZStack {
@@ -57,12 +42,6 @@ struct ContentView: View {
             }
         }
         .sheet(item: $credHost) { CredentialsSheet(host: $0).environmentObject(engine) }
-        .alert("DELETE MODE ARMED", isPresented: $showConfirm) {
-            Button("Sync & delete", role: .destructive) { engine.sync(routes: pendingRoutes, nodes: pendingNodes) }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("--delete removes files at the destination (nodes or local folder) that do not exist in the origin, for \(pendingRoutes.count) route(s). Use DRY RUN first to preview.")
-        }
     }
 
     // MARK: Header / tabs
@@ -412,8 +391,6 @@ struct ContentView: View {
     private var controlBar: some View {
         let routes = engine.selectedRouteIDs
         let nodes = engine.selectedNodeIDs
-        let allRoutes = engine.settings.routes.map(\.id)
-        let allNodes = engine.hosts.map(\.id)
         return HStack(spacing: 16) {
             Toggle("DRY RUN", isOn: $engine.settings.dryRun).toggleStyle(NeonToggle(color: Neon.green))
             Toggle("--DELETE", isOn: $engine.settings.deleteExtra).toggleStyle(NeonToggle(color: Neon.red))
@@ -424,15 +401,15 @@ struct ContentView: View {
             if engine.running {
                 Button("■ ABORT") { engine.cancel() }.buttonStyle(NeonButtonStyle(color: Neon.red, filled: true))
             }
-            Button("SYNC SELECTED") { request(routes: routes, nodes: nodes) }
+            Button("SYNC SELECTED") { engine.requestSync(routes: routes, nodes: nodes) }
                 .buttonStyle(NeonButtonStyle(color: Neon.cyan, filled: true))
-                .disabled(engine.running || routes.isEmpty || (nodes.isEmpty && engine.needsNodes(routes)))
-            Button("RUN-DRY") { request(routes: allRoutes, nodes: allNodes, dry: true) }
+                .disabled(!engine.canSync(routes: routes, nodes: nodes))
+            Button("RUN-DRY") { engine.requestSyncAll(dry: true) }
                 .buttonStyle(NeonButtonStyle(color: Neon.green, filled: true))
-                .disabled(engine.running || allRoutes.isEmpty || (allNodes.isEmpty && engine.needsNodes(allRoutes)))
-            Button("SYNC ALL") { request(routes: allRoutes, nodes: allNodes) }
+                .disabled(!engine.canSyncAll)
+            Button("SYNC ALL") { engine.requestSyncAll() }
                 .buttonStyle(NeonButtonStyle(color: Neon.yellow, filled: true))
-                .disabled(engine.running || allRoutes.isEmpty || (allNodes.isEmpty && engine.needsNodes(allRoutes)))
+                .disabled(!engine.canSyncAll)
         }
     }
 

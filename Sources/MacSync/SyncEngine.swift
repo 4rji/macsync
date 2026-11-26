@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 
@@ -29,6 +30,8 @@ final class SyncEngine: ObservableObject {
     @Published private(set) var routeStates: [UUID: RunState] = [:]
     @Published private(set) var reach: [String: Reach] = [:]
     @Published private(set) var log: [LogLine] = []
+    @Published private(set) var runRouteIDs: [UUID] = []
+    @Published private(set) var wasCancelled = false
     @Published private(set) var running = false
     @Published private(set) var keyed: Set<String> = []
 
@@ -252,13 +255,43 @@ final class SyncEngine: ObservableObject {
 
     // MARK: Run
 
+    private var allRouteIDs: [UUID] { settings.routes.map(\.id) }
+    private var allNodeIDs: [String] { hosts.map(\.id) }
+
+    func canSync(routes: [UUID], nodes: [String]) -> Bool {
+        !running && !routes.isEmpty && (!nodes.isEmpty || !needsNodes(routes))
+    }
+
+    var canSyncAll: Bool { canSync(routes: allRouteIDs, nodes: allNodeIDs) }
+
+    func requestSyncAll(dry: Bool = false) {
+        requestSync(routes: allRouteIDs, nodes: allNodeIDs, dry: dry)
+    }
+
+    func requestSync(routes: [UUID], nodes: [String], dry: Bool = false) {
+        guard canSync(routes: routes, nodes: nodes) else { return }
+        if settings.deleteExtra && !settings.dryRun && !dry {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "DELETE MODE ARMED"
+            alert.informativeText = "--delete removes files at the destination (nodes or local folder) that do not exist in the origin, for \(routes.count) route(s). Use DRY RUN first to preview."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Sync & delete").hasDestructiveAction = true
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
+        sync(routes: routes, nodes: nodes, dry: dry ? true : nil)
+    }
+
     /// Node routes are pushed to every node (routes × nodes); routes with a local destination run once.
-    func sync(routes routeIDs: [UUID], nodes ids: [String], dry: Bool? = nil) {
+    private func sync(routes routeIDs: [UUID], nodes ids: [String], dry: Bool? = nil) {
         guard !running, !routeIDs.isEmpty else { return }
         guard let rsync = Self.rsyncPath else { add("rsync not found.", .err); return }
         let routes = routeIDs.compactMap { id in settings.routes.first { $0.id == id } }
         guard routes.contains(where: { $0.toLocal || !targets(for: $0, global: ids).isEmpty }) else { return }
 
+        runRouteIDs = routes.map(\.id)
+        wasCancelled = false
         running = true
         cancelled = false
         dryOverride = dry
@@ -268,7 +301,7 @@ final class SyncEngine: ObservableObject {
         routes.forEach { routeStates[$0.id] = .queued }
 
         Task {
-            defer { running = false; dryOverride = nil }
+            defer { wasCancelled = cancelled; running = false; dryOverride = nil }
             var failedNodes = Set<String>()
             for r in routes {
                 if cancelled { break }
