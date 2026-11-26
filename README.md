@@ -16,6 +16,14 @@ MacSync checks whether it can reach each node's configured SSH port without atte
 
 ![MacSync route picker showing online and offline nodes](status.png)
 
+## Sync from the menu bar
+
+Closing the dashboard with the red close button keeps MacSync running. Click the MacSync icon next to the clock and choose **Sync All** to run every route with your current settings.
+
+The panel stays open during the sync and shows how many routes it has processed, along with the latest `rsync` activity. When the run ends, the result stays visible for five seconds. The panel then closes, and MacSync stays available in the menu bar. Choose **Open MacSync** to return to the dashboard, or press **⌘Q** to quit the app.
+
+![MacSync menu bar panel with Sync Status and the Sync All button](reloj.png)
+
 ## Install from source
 
 You need macOS 13 or later, a Swift 5.9 or newer toolchain with a macOS SDK, and `rsync` on your Mac and each remote host. Use Xcode or a compatible Command Line Tools installation to build the app.
