@@ -12,7 +12,7 @@ MacSync is a macOS app for syncing files and folders over SSH with `rsync`. It l
 
 ## Node status
 
-MacSync checks whether it can reach each node's configured SSH port without attempting a login. The route picker shows reachable nodes in green and unreachable nodes in red. The **Nodes** tab also shows which hosts use an SSH proxy and skips direct checks for those hosts.
+While the dashboard is visible, MacSync checks whether it can reach each node's configured SSH port without attempting a login. Closing or minimizing the dashboard cancels active checks. They resume when you show the dashboard again. The route picker shows reachable nodes in green and unreachable nodes in red. The **Nodes** tab also shows which hosts use an SSH proxy and skips direct checks for those hosts.
 
 ![MacSync route picker showing online and offline nodes](status.png)
 

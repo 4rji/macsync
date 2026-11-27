@@ -86,8 +86,29 @@ struct Settings: Codable {
     }
 }
 
+enum RouteEndpoint: String { case origin = "Origin", destination = "Destination" }
+
+enum EndpointStatus {
+    case available(String), unknown(String), problem(String)
+
+    var detail: String {
+        switch self {
+        case .available(let text), .unknown(let text), .problem(let text): return text
+        }
+    }
+}
+
+struct SyncFailure: Equatable {
+    var endpoint: RouteEndpoint?
+    let reason: String
+    // A completed transfer describes the route as it was when the command ran.
+    var attemptedRoute: Route?
+
+    var summary: String { endpoint.map { "\($0.rawValue) · \(reason)" } ?? reason }
+}
+
 enum RunState: Equatable {
-    case idle, queued, running, ok, failed(String)
+    case idle, queued, running, ok, failed(SyncFailure)
 }
 
 struct LogLine: Identifiable {

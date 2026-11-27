@@ -6,62 +6,79 @@ import Network
 /// Nodes behind ProxyJump/ProxyCommand can't be probed directly and report `.proxied`.
 enum Reachability {
     static func check(alias: String) async -> Reach {
-        guard let ep = await endpoint(for: alias) else { return .unknown }
+        guard !Task.isCancelled, let ep = await endpoint(for: alias), !Task.isCancelled else { return .unknown }
         if ep.proxied { return .proxied }
         return await probe(host: ep.host, port: ep.port)
     }
 
     private static func endpoint(for alias: String) async -> (host: String, port: UInt16, proxied: Bool)? {
-        await withCheckedContinuation { cont in
-            DispatchQueue.global().async {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-                p.arguments = ["-G", alias]
-                let out = Pipe()
-                p.standardOutput = out
-                p.standardError = FileHandle.nullDevice
-                do { try p.run() } catch { cont.resume(returning: nil); return }
-                let data = out.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                guard p.terminationStatus == 0 else { cont.resume(returning: nil); return }
-                var host = "", port: UInt16 = 22, proxied = false
-                for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
-                    let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
-                    guard parts.count == 2 else { continue }
-                    switch parts[0] {
-                    case "hostname": host = parts[1]
-                    case "port": port = UInt16(parts[1]) ?? 22
-                    case "proxyjump", "proxycommand": if parts[1] != "none" { proxied = true }
-                    default: break
-                    }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.arguments = ["-G", alias]
+        let out = Pipe()
+        process.standardOutput = out
+        process.standardError = FileHandle.nullDevice
+        let launchLock = NSLock()
+        return await withTaskCancellationHandler {
+            do {
+                try launchLock.withLock {
+                    try Task.checkCancellation()
+                    try process.run()
                 }
-                cont.resume(returning: host.isEmpty ? nil : (host, port, proxied))
+            } catch { return nil }
+            let data = await withCheckedContinuation { cont in
+                DispatchQueue.global().async {
+                    let data = out.fileHandleForReading.readDataToEndOfFile()
+                    process.waitUntilExit()
+                    cont.resume(returning: data)
+                }
+            }
+            guard !Task.isCancelled, process.terminationStatus == 0 else { return nil }
+            var host = "", port: UInt16 = 22, proxied = false
+            for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+                let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
+                guard parts.count == 2 else { continue }
+                switch parts[0] {
+                case "hostname": host = parts[1]
+                case "port": port = UInt16(parts[1]) ?? 22
+                case "proxyjump", "proxycommand": if parts[1] != "none" { proxied = true }
+                default: break
+                }
+            }
+            return host.isEmpty ? nil : (host, port, proxied)
+        } onCancel: {
+            launchLock.withLock {
+                if process.isRunning { process.terminate() }
             }
         }
     }
 
     private static func probe(host: String, port: UInt16, timeout: TimeInterval = 2.5) async -> Reach {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { return .unknown }
-        return await withCheckedContinuation { cont in
-            let q = DispatchQueue(label: "macsync.probe")
-            let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
-            let start = Date()
-            var finished = false
-            func finish(_ r: Reach) {          // always runs on q
-                guard !finished else { return }
-                finished = true
-                conn.cancel()
-                cont.resume(returning: r)
-            }
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        let queue = DispatchQueue(label: "macsync.probe")
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let start = Date()
+        let results = AsyncStream<Reach>(bufferingPolicy: .bufferingOldest(1)) { continuation in
             conn.stateUpdateHandler = { state in
                 switch state {
-                case .ready: finish(.online(Int(Date().timeIntervalSince(start) * 1000)))
-                case .failed, .waiting: finish(.offline)    // refused / no route
+                case .ready: continuation.yield(.online(Int(Date().timeIntervalSince(start) * 1000)))
+                case .failed, .waiting: continuation.yield(.offline)
                 default: break
                 }
             }
-            q.asyncAfter(deadline: .now() + timeout) { finish(.offline) }
-            conn.start(queue: q)
+            timer.setEventHandler { continuation.yield(.offline) }
         }
+        timer.schedule(deadline: .now() + timeout)
+        timer.resume()
+        defer {
+            timer.cancel()
+            conn.cancel()
+        }
+        guard !Task.isCancelled else { return .unknown }
+        conn.start(queue: queue)
+        // Cancelling the polling task also ends a suspended AsyncStream iteration.
+        for await result in results { return result }
+        return .unknown
     }
 }

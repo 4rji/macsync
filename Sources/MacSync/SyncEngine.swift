@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 
@@ -22,6 +23,44 @@ final class LineSplitter {
     }
 }
 
+private struct CommandResult {
+    let code: Int32
+    let diagnostic: String?
+
+    func failure(for route: Route, remote: RouteEndpoint, host: String) -> SyncFailure? {
+        guard code != 0 else { return nil }
+        let detail = diagnostic ?? "rsync exited with status \(code). See the console for details."
+        let line = detail.lowercased()
+        var end: RouteEndpoint?
+        if line.hasPrefix("ssh:") || line.contains("host key verification failed") ||
+            (code == 255 && line.contains("permission denied")) {
+            end = remote
+        } else if ["no such file", "permission denied", "no space left", "read-only file system",
+                   "not a directory", "operation not permitted"].contains(where: line.contains) {
+            if line.hasPrefix("rsync: [sender]") {
+                end = remote == .origin || !route.sourceRemote ? .origin : nil
+            } else if line.hasPrefix("rsync: [receiver]") || line.hasPrefix("rsync: [generator]") {
+                end = remote == .destination || route.toLocal ? .destination : nil
+            } else {
+                // Some rsync versions report a pathname without a sender/receiver tag.
+                func mentions(_ path: String) -> Bool {
+                    let path = path.trimmed
+                    guard path.hasPrefix("/"), path != "/" else { return false }
+                    let dir = path.hasSuffix("/") ? String(path.dropLast()) : path
+                    return ["\"\(dir)\"", "\"\(dir)/", ": \(dir):", ": \(dir)/"].contains(where: detail.contains)
+                }
+                let source = mentions(route.source)
+                let destination = mentions(route.toLocal ? route.localPath : route.destination)
+                if source != destination {
+                    if source && (remote == .origin || !route.sourceRemote) { end = .origin }
+                    if destination && (remote == .destination || route.toLocal) { end = .destination }
+                }
+            }
+        }
+        return SyncFailure(endpoint: end, reason: "\(host) · \(detail)", attemptedRoute: route)
+    }
+}
+
 @MainActor
 final class SyncEngine: ObservableObject {
     @Published var settings: Settings { didSet { persist() } }
@@ -37,7 +76,8 @@ final class SyncEngine: ObservableObject {
 
     private var current: Process?
     private var cancelled = false
-    private var probing = false
+    private var reachabilityTask: Task<Void, Never>?
+    private var volumeChanges: AnyCancellable?
     private var dryOverride: Bool?
     private static let defaultsKey = "macsync.settings"
     static let stageRoot = NSHomeDirectory() + "/Library/Caches/MacSync/stage"
@@ -53,6 +93,12 @@ final class SyncEngine: ObservableObject {
             settings = Settings()
         }
         reload()
+        let center = NSWorkspace.shared.notificationCenter
+        volumeChanges = center.publisher(for: NSWorkspace.didMountNotification)
+            .merge(with: center.publisher(for: NSWorkspace.didUnmountNotification),
+                   center.publisher(for: NSWorkspace.didRenameVolumeNotification))
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
     }
 
     // MARK: Hosts / reachability
@@ -61,6 +107,10 @@ final class SyncEngine: ObservableObject {
         hosts = SSHConfig.load()
         reach = reach.filter { k, _ in hosts.contains { $0.id == k } }
         refreshKeyed()
+        if reachabilityTask != nil {
+            setReachabilityMonitoring(false)
+            setReachabilityMonitoring(true)
+        }
     }
 
     func refreshKeyed() {
@@ -90,20 +140,31 @@ final class SyncEngine: ObservableObject {
         settings.routes.contains { routeIDs.contains($0.id) && !$0.toLocal && targets(for: $0, global: []).isEmpty }
     }
 
-    func checkReachability() {
-        guard !probing else { return }
-        probing = true
+    func setReachabilityMonitoring(_ visible: Bool) {
+        guard visible else {
+            reachabilityTask?.cancel()
+            reachabilityTask = nil
+            return
+        }
+        guard reachabilityTask == nil else { return }
+        reachabilityTask = Task {
+            while !Task.isCancelled {
+                await checkReachability()
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
+    }
+
+    private func checkReachability() async {
         let ids = hosts.map(\.id)
         for id in ids where reach[id] == nil { reach[id] = .checking }
-        Task {
-            let results = await withTaskGroup(of: (String, Reach).self) { group -> [String: Reach] in
-                for id in ids { group.addTask { (id, await Reachability.check(alias: id)) } }
-                var out: [String: Reach] = [:]
-                for await (id, r) in group { out[id] = r }
-                return out
+        await withTaskGroup(of: (String, Reach).self) { group in
+            for id in ids {
+                group.addTask { (id, await Reachability.check(alias: id)) }
             }
-            reach.merge(results) { $1 }
-            probing = false
+            var results: [String: Reach] = [:]
+            for await (id, result) in group { results[id] = result }
+            if !Task.isCancelled { reach.merge(results) { $1 } }
         }
     }
 
@@ -228,29 +289,62 @@ final class SyncEngine: ObservableObject {
         return e
     }
 
-    private func validate(_ r: Route) -> String? {
-        guard !r.source.trimmed.isEmpty else { return "origin is empty" }
+    private func originProblem(_ r: Route) -> String? {
+        guard !r.source.trimmed.isEmpty else { return "Enter a source path." }
         if r.sourceRemote {
-            guard hosts.contains(where: { $0.id == r.sourceHost }) else { return "pick an origin node" }
-            guard r.source.trimmed != "/" else { return "refusing to mirror the remote root" }
+            guard hosts.contains(where: { $0.id == r.sourceHost }) else { return "Choose an SSH host for the source." }
+            guard r.source.trimmed != "/" else { return "Choose a folder below the remote root (/)." }
         } else if !FileManager.default.fileExists(atPath: localSource(r)) {
-            return "origin not found: \(localSource(r))"
-        }
-        if r.toLocal {
-            guard !r.localPath.trimmed.isEmpty else { return "local folder is empty" }
-            let dest = localDestPath(r)
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: dest, isDirectory: &isDir), isDir.boolValue else {
-                return "local folder not found: \(dest)"
-            }
-            let std = (dest as NSString).standardizingPath
-            if settings.deleteExtra && (std == "/" || std == NSHomeDirectory()) {
-                return "refusing --delete into / or the home folder"
-            }
-        } else {
-            guard !r.destination.trimmed.isEmpty else { return "destination is empty" }
+            return missingPath(localSource(r))
         }
         return nil
+    }
+
+    private func missingPath(_ path: String) -> String {
+        let parts = (path as NSString).pathComponents
+        if parts.starts(with: ["/", "Volumes"]), parts.count >= 3 {
+            let volume = "/Volumes/" + parts[2]
+            if !FileManager.default.fileExists(atPath: volume) {
+                return "Volume \(volume) is unavailable. Connect or mount it to use this route."
+            }
+        }
+        return "Local path not found: \(path)"
+    }
+
+    private func destinationProblem(_ r: Route) -> String? {
+        guard r.toLocal else { return r.destination.trimmed.isEmpty ? "Enter a path on the destination node." : nil }
+        guard !r.localPath.trimmed.isEmpty else { return "Choose a local destination folder." }
+        let dest = URL(fileURLWithPath: localDestPath(r)).path
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dest, isDirectory: &isDir) else { return missingPath(dest) }
+        guard isDir.boolValue else { return "\(dest) is a file. Choose a folder." }
+        let std = (dest as NSString).standardizingPath
+        if settings.deleteExtra && (std == "/" || std == NSHomeDirectory()) {
+            return "Choose a folder other than / or your home folder when using --delete."
+        }
+        return nil
+    }
+
+    func endpointStatus(_ endpoint: RouteEndpoint, route r: Route, nodes: [String]) -> EndpointStatus {
+        let issue = endpoint == .origin ? originProblem(r) : destinationProblem(r)
+        if let issue { return .problem(issue) }
+        if case .failed(let failure) = routeStates[r.id], failure.attemptedRoute == r, failure.endpoint == endpoint {
+            return .problem("Last sync · \(failure.reason)")
+        }
+        if endpoint == .origin && !r.sourceRemote { return .available("Local source exists.") }
+        if endpoint == .destination && r.toLocal { return .available("Local destination folder exists.") }
+        let peers = endpoint == .origin ? [r.sourceHost] : nodes
+        guard !peers.isEmpty else { return .unknown("Choose destination nodes, or use Sync All for every node.") }
+        let offline = peers.filter { reach[$0] == .offline }
+        if !offline.isEmpty { return .problem("SSH port unreachable on " + offline.joined(separator: ", ")) }
+        let allOnline = peers.allSatisfy { host in
+            if case .online = reach[host] { return true }
+            return false
+        }
+        if allOnline {
+            return .available("SSH reachable. The remote path is checked during sync.")
+        }
+        return .unknown("SSH reachability unconfirmed. The remote path is checked during sync.")
     }
 
     // MARK: Run
@@ -302,12 +396,14 @@ final class SyncEngine: ObservableObject {
 
         Task {
             defer { wasCancelled = cancelled; running = false; dryOverride = nil }
-            var failedNodes = Set<String>()
+            var failedNodes: [String: SyncFailure] = [:]
             for r in routes {
                 if cancelled { break }
-                if let problem = validate(r) {
-                    add("✘ \(r.title): \(problem)", .err)
-                    routeStates[r.id] = .failed(problem)
+                let issues = [originProblem(r).map { SyncFailure(endpoint: .origin, reason: $0) },
+                              destinationProblem(r).map { SyncFailure(endpoint: .destination, reason: $0) }].compactMap { $0 }
+                if let first = issues.first {
+                    for issue in issues { add("✘ \(r.title) · \(issue.summary)", .err) }
+                    routeStates[r.id] = .failed(first)
                     continue
                 }
                 routeStates[r.id] = .running
@@ -315,10 +411,11 @@ final class SyncEngine: ObservableObject {
 
                 if r.toLocal {
                     add("⇣ \(r.sourceHost):\(r.source.trimmed) → \(localDestPath(r))\(isDry ? "  [DRY RUN]" : "")", .info)
-                    let code = await exec(rsync, toLocalArgs(r), env: environment(for: r.sourceHost))
+                    let result = await exec(rsync, toLocalArgs(r), env: environment(for: r.sourceHost))
                     if cancelled { break }
-                    routeStates[r.id] = code == 0 ? .ok : .failed("see console")
-                    add(code == 0 ? "✔ \(r.title) done" : "✘ \(r.title) failed (exit \(code))", code == 0 ? .ok : .err)
+                    let failure = result.failure(for: r, remote: .origin, host: r.sourceHost)
+                    routeStates[r.id] = failure.map(RunState.failed) ?? .ok
+                    add(failure.map { "✘ \(r.title) · \($0.summary)" } ?? "✔ \(r.title) done", failure == nil ? .ok : .err)
                     continue
                 }
                 let nodes = targets(for: r, global: ids)
@@ -330,24 +427,29 @@ final class SyncEngine: ObservableObject {
 
                 var source = localSource(r)
                 if r.sourceRemote {
-                    guard await pull(r, rsync) else {
-                        routeStates[r.id] = cancelled ? .idle : .failed("pull failed")
+                    if let failure = await pull(r, rsync) {
+                        routeStates[r.id] = cancelled ? .idle : .failed(failure)
                         continue
                     }
                     source = stagedSource(r)
                 }
-                var routeOK = true
+                var firstFailure: SyncFailure?
                 for id in nodes {
                     if cancelled { break }
                     states[id] = .running
                     add("▶ \(id)\(isDry ? "  [DRY RUN]" : "")", .info)
-                    let code = await exec(rsync, rsyncArgs(r, host: id, source: source), env: environment(for: id))
+                    let result = await exec(rsync, rsyncArgs(r, host: id, source: source), env: environment(for: id))
                     if cancelled { break }
-                    if code != 0 { failedNodes.insert(id); routeOK = false }
-                    states[id] = failedNodes.contains(id) ? .failed("see console") : .ok
-                    add(code == 0 ? "✔ \(id) done" : "✘ \(id) failed (exit \(code))", code == 0 ? .ok : .err)
+                    if let failure = result.failure(for: r, remote: .destination, host: id) {
+                        failedNodes[id] = failure
+                        firstFailure = firstFailure ?? failure
+                        add("✘ \(r.title) · \(failure.summary)", .err)
+                    } else {
+                        add("✔ \(id) done", .ok)
+                    }
+                    states[id] = failedNodes[id].map(RunState.failed) ?? .ok
                 }
-                routeStates[r.id] = cancelled ? .idle : (routeOK ? .ok : .failed("see console"))
+                routeStates[r.id] = cancelled ? .idle : (firstFailure.map(RunState.failed) ?? .ok)
             }
             // Anything still pending (aborted or skipped) goes back to idle.
             for id in allTargets where states[id] == .queued || states[id] == .running { states[id] = .idle }
@@ -357,16 +459,19 @@ final class SyncEngine: ObservableObject {
     }
 
     /// Remote origin: mirror it into a local staging dir once, then push from there to every node.
-    private func pull(_ r: Route, _ rsync: String) async -> Bool {
+    private func pull(_ r: Route, _ rsync: String) async -> SyncFailure? {
         do {
             try FileManager.default.createDirectory(atPath: stageDir(r), withIntermediateDirectories: true)
         } catch {
-            add("Cannot create staging dir: \(error.localizedDescription)", .err); return false
+            let failure = SyncFailure(reason: "Cannot create local staging folder: \(error.localizedDescription)")
+            add(failure.summary, .err)
+            return failure
         }
         add("⇣ PULL \(r.sourceHost):\(r.source.trimmed) → local staging (always real, even in dry run)", .info)
-        let code = await exec(rsync, pullArgs(r), env: environment(for: r.sourceHost))
-        if code != 0 && !cancelled { add("✘ pull failed (exit \(code))", .err) }
-        return code == 0 && !cancelled
+        let result = await exec(rsync, pullArgs(r), env: environment(for: r.sourceHost))
+        let failure = result.failure(for: r, remote: .origin, host: r.sourceHost)
+        if let failure, !cancelled { add("✘ \(r.title) · \(failure.summary)", .err) }
+        return failure
     }
 
     func cancel() {
@@ -391,52 +496,64 @@ final class SyncEngine: ObservableObject {
                     "-oPubkeyAuthentication=no", "-oPreferredAuthentications=password,keyboard-interactive",
                     "-oNumberOfPasswordPrompts=1", host, remote]
         add("▶ installing \((pubKeyPath as NSString).lastPathComponent) on \(host)", .info)
-        let code = await exec("/usr/bin/ssh", args, env: environment(for: host), stdin: Data((key + "\n").utf8))
+        let code = await exec("/usr/bin/ssh", args, env: environment(for: host), stdin: Data((key + "\n").utf8)).code
         add(code == 0 ? "✔ key installed on \(host)" : "✘ key install failed (exit \(code))", code == 0 ? .ok : .err)
         return code == 0
     }
 
     // MARK: Process plumbing
 
-    private func exec(_ exe: String, _ args: [String], env: [String: String], stdin: Data? = nil) async -> Int32 {
+    private func exec(_ exe: String, _ args: [String], env: [String: String], stdin: Data? = nil) async -> CommandResult {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
         p.environment = env
         let out = Pipe()
+        let err = Pipe()
         let inPipe = Pipe()
         p.standardOutput = out
-        p.standardError = out
+        p.standardError = err
         p.standardInput = stdin == nil ? FileHandle.nullDevice : inPipe
-        let splitter = LineSplitter()
-        out.fileHandleForReading.readabilityHandler = { [weak self] h in
-            let d = h.availableData
-            guard !d.isEmpty else { return }
-            let lines = splitter.feed(d)
-            Task { @MainActor in lines.forEach { self?.add($0, .out) } }
+        do {
+            try p.run()
+        } catch {
+            let detail = "Cannot launch \(exe): \(error.localizedDescription)"
+            add(detail, .err)
+            return CommandResult(code: -1, diagnostic: detail)
         }
         current = p
-        return await withCheckedContinuation { (cont: CheckedContinuation<Int32, Never>) in
-            p.terminationHandler = { [weak self] proc in
-                out.fileHandleForReading.readabilityHandler = nil
-                var lines = splitter.feed(out.fileHandleForReading.readDataToEndOfFile())
-                if let tail = splitter.flush() { lines.append(tail) }
-                let status = proc.terminationStatus
-                Task { @MainActor in
-                    lines.forEach { self?.add($0, .out) }
-                    cont.resume(returning: status)
+        defer { if current === p { current = nil } }
+        async let output = drain(out, kind: .out)
+        async let diagnostic = drain(err, kind: .err)
+        if let stdin {
+            inPipe.fileHandleForWriting.write(stdin)
+            try? inPipe.fileHandleForWriting.close()
+        }
+        let code = await Task.detached {
+            p.waitUntilExit()
+            return p.terminationStatus
+        }.value
+        _ = await output
+        return await CommandResult(code: code, diagnostic: diagnostic)
+    }
+
+    private func drain(_ pipe: Pipe, kind: LogLine.Kind) async -> String? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let splitter = LineSplitter()
+                var diagnostic: String?
+                while true {
+                    let data = pipe.fileHandleForReading.availableData
+                    let lines = data.isEmpty ? [splitter.flush()].compactMap { $0 } : splitter.feed(data)
+                    if !lines.isEmpty {
+                        if kind == .err && diagnostic == nil {
+                            diagnostic = lines.first { !$0.trimmed.isEmpty && !$0.hasPrefix("Warning:") }
+                        }
+                        DispatchQueue.main.sync { lines.forEach { self.add($0, kind) } }
+                    }
+                    if data.isEmpty { break }
                 }
-            }
-            do {
-                try p.run()
-                if let stdin {
-                    inPipe.fileHandleForWriting.write(stdin)
-                    try? inPipe.fileHandleForWriting.close()
-                }
-            } catch {
-                out.fileHandleForReading.readabilityHandler = nil
-                add("Cannot launch \(exe): \(error.localizedDescription)", .err)
-                cont.resume(returning: -1)
+                continuation.resume(returning: diagnostic)
             }
         }
     }

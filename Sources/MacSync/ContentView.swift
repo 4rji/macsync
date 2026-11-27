@@ -35,12 +35,7 @@ struct ContentView: View {
             }
             .keyboardShortcut("f", modifiers: .command).opacity(0)
         }
-        .task {
-            while !Task.isCancelled {
-                engine.checkReachability()
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
-            }
-        }
+        .background(DashboardVisibility(engine: engine))
         .sheet(item: $credHost) { CredentialsSheet(host: $0).environmentObject(engine) }
     }
 
@@ -128,6 +123,29 @@ struct ContentView: View {
 
     // MARK: Routes tab
 
+    private func endpointLabel(_ title: String, status: EndpointStatus, color: Color) -> some View {
+        let dot: Color
+        switch status {
+        case .available: dot = Neon.green
+        case .problem: dot = Neon.red
+        case .unknown: dot = Neon.dim
+        }
+        return HStack(spacing: 5) {
+            Circle().fill(dot).frame(width: 8, height: 8)
+            Text(title).font(Neon.mono(11, .bold)).foregroundColor(color)
+        }
+        .frame(width: 60, alignment: .leading)
+        .help(status.detail)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title). \(status.detail)")
+    }
+
+    private func issueLine(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .font(Neon.mono(11, .medium)).foregroundColor(Neon.red)
+            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+    }
+
     private var routesPanel: some View {
         Panel(title: "ROUTES", color: Neon.cyan, accessory: {
             HStack(spacing: 8) {
@@ -154,6 +172,9 @@ struct ContentView: View {
         let r = route.wrappedValue
         let selected = engine.settings.selectedRoutes.contains(r.id)
         let state = engine.routeStates[r.id] ?? .idle
+        let nodes = engine.targets(for: r, global: engine.selectedNodeIDs)
+        let origin = engine.endpointStatus(.origin, route: r, nodes: nodes)
+        let destination = engine.endpointStatus(.destination, route: r, nodes: nodes)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 checkbox(selected, Neon.cyan) { engine.toggleRoute(r.id) }
@@ -161,7 +182,11 @@ struct ContentView: View {
                     .shadow(color: stateColor(state), radius: state == .running ? 8 : 3)
                 TextField("", text: route.name, prompt: Text("route name").foregroundColor(Neon.dim))
                     .textFieldStyle(.plain).font(Neon.mono(14, .black)).foregroundColor(Neon.cyan)
-                stateBadge(state)
+                if case .failed(let failure) = state {
+                    stateBadge(state).help("Last sync · \(failure.summary)")
+                } else {
+                    stateBadge(state)
+                }
                 Spacer()
                 Button { engine.duplicateRoute(r.id) } label: { Image(systemName: "plus.square.on.square") }
                     .buttonStyle(.plain).foregroundColor(Neon.dim).help("Duplicate route")
@@ -169,7 +194,7 @@ struct ContentView: View {
                     .buttonStyle(.plain).foregroundColor(Neon.red.opacity(0.8)).help("Delete route")
             }
             HStack(spacing: 10) {
-                Text("ORIGIN").font(Neon.mono(11, .bold)).foregroundColor(Neon.cyan).frame(width: 60, alignment: .leading)
+                endpointLabel("ORIGIN", status: origin, color: Neon.cyan)
                 HStack(spacing: 4) {
                     Button("LOCAL") { route.sourceRemote.wrappedValue = false }
                         .buttonStyle(NeonButtonStyle(color: Neon.cyan, filled: !r.sourceRemote))
@@ -188,8 +213,9 @@ struct ContentView: View {
                         .help("Show in Finder")
                 }
             }
+            if case .problem(let why) = origin { issueLine("Origin · \(why)") }
             HStack(spacing: 10) {
-                Text("DEST").font(Neon.mono(11, .bold)).foregroundColor(Neon.magenta).frame(width: 60, alignment: .leading)
+                endpointLabel("DEST", status: destination, color: Neon.magenta)
                 if r.sourceRemote {
                     HStack(spacing: 4) {
                         Button("NODES") { route.destLocal.wrappedValue = false }
@@ -211,7 +237,11 @@ struct ContentView: View {
                     NeonField(text: route.destination, prompt: "/var/www/project/   (path on each target node)", color: Neon.magenta)
                 }
             }
-            Text(engine.preview(route: r, host: engine.targets(for: r, global: engine.selectedNodeIDs).first))
+            if case .problem(let why) = destination { issueLine("Destination · \(why)") }
+            if case .failed(let failure) = state, failure.endpoint == nil {
+                issueLine("Last sync · \(failure.reason)")
+            }
+            Text(engine.preview(route: r, host: nodes.first))
                 .font(Neon.mono(10)).foregroundColor(Neon.dim)
                 .lineLimit(3).textSelection(.enabled)
         }
@@ -326,7 +356,7 @@ struct ContentView: View {
                     .help("Check every node currently shown")
                 Button("UNCHECK") { engine.settings.selectedNodes.subtract(shown.map(\.id)) }
                     .help("Uncheck every node currently shown")
-                Button { engine.reload(); engine.checkReachability() } label: { Image(systemName: "arrow.clockwise") }
+                Button { engine.reload() } label: { Image(systemName: "arrow.clockwise") }
                     .help("Reload ~/.ssh/config and re-check online status")
             }
             .buttonStyle(NeonButtonStyle(color: Neon.magenta))
