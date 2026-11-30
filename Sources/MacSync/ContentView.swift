@@ -216,13 +216,11 @@ struct ContentView: View {
             if case .problem(let why) = origin { issueLine("Origin · \(why)") }
             HStack(spacing: 10) {
                 endpointLabel("DEST", status: destination, color: Neon.magenta)
-                if r.sourceRemote {
-                    HStack(spacing: 4) {
-                        Button("NODES") { route.destLocal.wrappedValue = false }
-                            .buttonStyle(NeonButtonStyle(color: Neon.magenta, filled: !r.destLocal))
-                        Button("LOCAL") { route.destLocal.wrappedValue = true }
-                            .buttonStyle(NeonButtonStyle(color: Neon.magenta, filled: r.destLocal))
-                    }
+                HStack(spacing: 4) {
+                    Button("LOCAL") { route.destLocal.wrappedValue = true }
+                        .buttonStyle(NeonButtonStyle(color: Neon.magenta, filled: r.destLocal))
+                    Button("REMOTE") { route.destLocal.wrappedValue = false }
+                        .buttonStyle(NeonButtonStyle(color: Neon.magenta, filled: !r.destLocal))
                 }
                 if r.toLocal {
                     NeonField(text: route.localPath, prompt: "~/Downloads/   (local folder, must exist)", color: Neon.magenta)

@@ -27,11 +27,18 @@ struct Route: Identifiable, Codable, Hashable {
     var sourceHost = ""
     var destination = ""      // path on every target node
     var destNodes: [String] = []   // target nodes for this route; empty = nodes checked in the NODES tab
-    var destLocal = false     // remote origin only: pull into a local folder instead of pushing to nodes
+    var destLocal = false     // copy into a local folder instead of pushing to nodes
     var localPath = ""
 
     var title: String { name.isEmpty ? "unnamed route" : name }
-    var toLocal: Bool { sourceRemote && destLocal }
+    var toLocal: Bool { destLocal }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, source, sourceRemote, sourceHost, destination, destNodes, localPath
+        case destLocal = "localDestination"
+    }
+    // v1 stored `destLocal`, which only applied to remote origins.
+    private enum LegacyKeys: String, CodingKey { case destLocal }
 
     init(name: String = "") { self.name = name }
 
@@ -44,7 +51,13 @@ struct Route: Identifiable, Codable, Hashable {
         sourceHost = try c.decodeIfPresent(String.self, forKey: .sourceHost) ?? ""
         destination = try c.decodeIfPresent(String.self, forKey: .destination) ?? ""
         destNodes = try c.decodeIfPresent([String].self, forKey: .destNodes) ?? []
-        destLocal = try c.decodeIfPresent(Bool.self, forKey: .destLocal) ?? false
+        if let local = try c.decodeIfPresent(Bool.self, forKey: .destLocal) {
+            destLocal = local
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+            let old = try legacy.decodeIfPresent(Bool.self, forKey: .destLocal) ?? false
+            destLocal = sourceRemote && old
+        }
         localPath = try c.decodeIfPresent(String.self, forKey: .localPath) ?? ""
     }
 }

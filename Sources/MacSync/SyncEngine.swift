@@ -27,20 +27,23 @@ private struct CommandResult {
     let code: Int32
     let diagnostic: String?
 
-    func failure(for route: Route, remote: RouteEndpoint, host: String) -> SyncFailure? {
+    /// `ssh`: the endpoint reached over SSH, blamed for connection errors.
+    /// `readsOrigin` / `writesDestination`: the command touches the route's real endpoint, not the staging copy.
+    func failure(for route: Route, host: String, ssh: RouteEndpoint?,
+                 readsOrigin: Bool, writesDestination: Bool) -> SyncFailure? {
         guard code != 0 else { return nil }
         let detail = diagnostic ?? "rsync exited with status \(code). See the console for details."
         let line = detail.lowercased()
         var end: RouteEndpoint?
         if line.hasPrefix("ssh:") || line.contains("host key verification failed") ||
             (code == 255 && line.contains("permission denied")) {
-            end = remote
+            end = ssh
         } else if ["no such file", "permission denied", "no space left", "read-only file system",
                    "not a directory", "operation not permitted"].contains(where: line.contains) {
             if line.hasPrefix("rsync: [sender]") {
-                end = remote == .origin || !route.sourceRemote ? .origin : nil
+                end = readsOrigin ? .origin : nil
             } else if line.hasPrefix("rsync: [receiver]") || line.hasPrefix("rsync: [generator]") {
-                end = remote == .destination || route.toLocal ? .destination : nil
+                end = writesDestination ? .destination : nil
             } else {
                 // Some rsync versions report a pathname without a sender/receiver tag.
                 func mentions(_ path: String) -> Bool {
@@ -52,8 +55,8 @@ private struct CommandResult {
                 let source = mentions(route.source)
                 let destination = mentions(route.toLocal ? route.localPath : route.destination)
                 if source != destination {
-                    if source && (remote == .origin || !route.sourceRemote) { end = .origin }
-                    if destination && (remote == .destination || route.toLocal) { end = .destination }
+                    if source && readsOrigin { end = .origin }
+                    if destination && writesDestination { end = .destination }
                 }
             }
         }
@@ -217,11 +220,13 @@ final class SyncEngine: ObservableObject {
 
     private func stageDir(_ r: Route) -> String { Self.stageRoot + "/" + r.id.uuidString }
 
-    private func sshCommand(_ host: String) -> String {
-        var o = ["ssh", "-oConnectTimeout=10", "-oStrictHostKeyChecking=accept-new"]
+    private func sshOptions(_ host: String) -> [String] {
+        var o = ["-oConnectTimeout=10", "-oStrictHostKeyChecking=accept-new"]
         if !keyed.contains(host) { o.append("-oBatchMode=yes") }   // no stored secret: never hang on a prompt
-        return o.joined(separator: " ")
+        return o
     }
+
+    private func sshCommand(_ host: String) -> String { (["ssh"] + sshOptions(host)).joined(separator: " ") }
 
     private func rsyncArgs(_ r: Route, host: String, source: String) -> [String] {
         var a = ["-a", "-v"]
@@ -255,27 +260,57 @@ final class SyncEngine: ObservableObject {
         return s.hasSuffix("/") ? s : s + "/"
     }
 
-    /// Remote origin straight into a local folder (no staging).
-    private func toLocalArgs(_ r: Route) -> [String] {
-        let host = r.sourceHost.isEmpty ? "<origin>" : r.sourceHost
+    /// Local destination folder: pulled straight from a remote origin or copied from a local one (no staging).
+    private func localDestArgs(_ r: Route) -> [String] {
         var a = ["-a", "-v"]
-        if settings.compress { a.append("-z") }
+        if settings.compress && r.sourceRemote { a.append("-z") }
         if dryOverride ?? settings.dryRun { a.append("-n") }
         if settings.deleteExtra { a.append("--delete") }
-        a += ["-e", sshCommand(host), "\(host):\(r.source.trimmed)", localDestPath(r)]
+        if r.sourceRemote {
+            let host = r.sourceHost.isEmpty ? "<origin>" : r.sourceHost
+            a += ["-e", sshCommand(host), "\(host):\(r.source.trimmed)"]
+        } else {
+            a.append(localSource(r))
+        }
+        a.append(localDestPath(r))
         return a
     }
 
-    func preview(route r: Route, host: String?) -> String {
-        func fmt(_ args: [String]) -> String {
-            "rsync " + args.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " ")
+    /// Quotes a remote path for the remote shell and keeps a leading `~` expandable.
+    private func remoteShellPath(_ raw: String) -> String {
+        var path = raw.trimmed
+        var home = ""
+        if path == "~" { return "~" }
+        if path.hasPrefix("~/") {
+            home = "~/"
+            path.removeFirst(2)
+            if path.isEmpty { return home }
+        } else if path.hasPrefix("-") {
+            path = "./" + path   // never let a path be parsed as an rsync option
         }
-        if r.toLocal { return fmt(toLocalArgs(r)) }
+        return home + "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Origin and destination on the same node: rsync runs there, so no data passes through this Mac.
+    private func sameHostArgs(_ r: Route, host: String) -> [String] {
+        var cmd = ["rsync", "-a", "-v"]
+        if dryOverride ?? settings.dryRun { cmd.append("-n") }
+        if settings.deleteExtra { cmd.append("--delete") }
+        cmd += [remoteShellPath(r.source), remoteShellPath(r.destination)]
+        return sshOptions(host) + [host, cmd.joined(separator: " ")]
+    }
+
+    func preview(route r: Route, host: String?) -> String {
+        func fmt(_ tool: String, _ args: [String]) -> String {
+            tool + " " + args.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " ")
+        }
+        if r.toLocal { return fmt("rsync", localDestArgs(r)) }
         let h = host ?? "<node>"
         if r.sourceRemote {
-            return fmt(pullArgs(r)) + "\n" + fmt(rsyncArgs(r, host: h, source: stagedSource(r)))
+            if h == r.sourceHost { return fmt("ssh", sameHostArgs(r, host: h)) }
+            return fmt("rsync", pullArgs(r)) + "\n" + fmt("rsync", rsyncArgs(r, host: h, source: stagedSource(r)))
         }
-        return fmt(rsyncArgs(r, host: h, source: localSource(r)))
+        return fmt("rsync", rsyncArgs(r, host: h, source: localSource(r)))
     }
 
     private func environment(for host: String?) -> [String: String] {
@@ -311,8 +346,15 @@ final class SyncEngine: ObservableObject {
         return "Local path not found: \(path)"
     }
 
-    private func destinationProblem(_ r: Route) -> String? {
-        guard r.toLocal else { return r.destination.trimmed.isEmpty ? "Enter a path on the destination node." : nil }
+    private func destinationProblem(_ r: Route, nodes: [String]) -> String? {
+        guard r.toLocal else {
+            guard !r.destination.trimmed.isEmpty else { return "Enter a path on the destination node." }
+            if r.sourceRemote, nodes.contains(r.sourceHost),
+               let clash = overlapProblem(source: remoteKey(r.source), destination: remoteKey(r.destination)) {
+                return "\(clash) on \(r.sourceHost)."
+            }
+            return nil
+        }
         guard !r.localPath.trimmed.isEmpty else { return "Choose a local destination folder." }
         let dest = URL(fileURLWithPath: localDestPath(r)).path
         var isDir: ObjCBool = false
@@ -322,11 +364,30 @@ final class SyncEngine: ObservableObject {
         if settings.deleteExtra && (std == "/" || std == NSHomeDirectory()) {
             return "Choose a folder other than / or your home folder when using --delete."
         }
+        if !r.sourceRemote,
+           let clash = overlapProblem(source: (localSource(r) as NSString).resolvingSymlinksInPath,
+                                      destination: (dest as NSString).resolvingSymlinksInPath) {
+            return clash + "."
+        }
+        return nil
+    }
+
+    /// Normalizes a remote path relative to the remote home so two paths on one node compare as text.
+    private func remoteKey(_ raw: String) -> String {
+        var p = raw.trimmed
+        if !p.hasPrefix("/") && !p.hasPrefix("~") { p = "~/" + p }
+        return (p as NSString).standardizingPath
+    }
+
+    /// Copies on one machine: a destination equal to the origin, or inside it, would copy the tree into itself.
+    private func overlapProblem(source: String, destination: String) -> String? {
+        if destination == source { return "Origin and destination are the same folder" }
+        if destination.hasPrefix(source == "/" ? "/" : source + "/") { return "Destination is inside the origin folder" }
         return nil
     }
 
     func endpointStatus(_ endpoint: RouteEndpoint, route r: Route, nodes: [String]) -> EndpointStatus {
-        let issue = endpoint == .origin ? originProblem(r) : destinationProblem(r)
+        let issue = endpoint == .origin ? originProblem(r) : destinationProblem(r, nodes: nodes)
         if let issue { return .problem(issue) }
         if case .failed(let failure) = routeStates[r.id], failure.attemptedRoute == r, failure.endpoint == endpoint {
             return .problem("Last sync · \(failure.reason)")
@@ -399,8 +460,10 @@ final class SyncEngine: ObservableObject {
             var failedNodes: [String: SyncFailure] = [:]
             for r in routes {
                 if cancelled { break }
+                let nodes = targets(for: r, global: ids)
                 let issues = [originProblem(r).map { SyncFailure(endpoint: .origin, reason: $0) },
-                              destinationProblem(r).map { SyncFailure(endpoint: .destination, reason: $0) }].compactMap { $0 }
+                              destinationProblem(r, nodes: nodes).map { SyncFailure(endpoint: .destination, reason: $0) }]
+                    .compactMap { $0 }
                 if let first = issues.first {
                     for issue in issues { add("✘ \(r.title) · \(issue.summary)", .err) }
                     routeStates[r.id] = .failed(first)
@@ -410,15 +473,17 @@ final class SyncEngine: ObservableObject {
                 add("━━ ROUTE \(r.title)", .info)
 
                 if r.toLocal {
-                    add("⇣ \(r.sourceHost):\(r.source.trimmed) → \(localDestPath(r))\(isDry ? "  [DRY RUN]" : "")", .info)
-                    let result = await exec(rsync, toLocalArgs(r), env: environment(for: r.sourceHost))
+                    let from = r.sourceRemote ? "\(r.sourceHost):\(r.source.trimmed)" : localSource(r)
+                    add("⇣ \(from) → \(localDestPath(r))\(isDry ? "  [DRY RUN]" : "")", .info)
+                    let env = environment(for: r.sourceRemote ? r.sourceHost : nil)
+                    let result = await exec(rsync, localDestArgs(r), env: env)
                     if cancelled { break }
-                    let failure = result.failure(for: r, remote: .origin, host: r.sourceHost)
+                    let failure = result.failure(for: r, host: r.sourceRemote ? r.sourceHost : "local",
+                                                 ssh: .origin, readsOrigin: true, writesDestination: true)
                     routeStates[r.id] = failure.map(RunState.failed) ?? .ok
                     add(failure.map { "✘ \(r.title) · \($0.summary)" } ?? "✔ \(r.title) done", failure == nil ? .ok : .err)
                     continue
                 }
-                let nodes = targets(for: r, global: ids)
                 if nodes.isEmpty {
                     add("⚠ \(r.title): no nodes selected, skipped", .err)
                     routeStates[r.id] = .idle
@@ -426,7 +491,8 @@ final class SyncEngine: ObservableObject {
                 }
 
                 var source = localSource(r)
-                if r.sourceRemote {
+                // Staging is only needed for nodes other than the origin node itself.
+                if r.sourceRemote && nodes.contains(where: { $0 != r.sourceHost }) {
                     if let failure = await pull(r, rsync) {
                         routeStates[r.id] = cancelled ? .idle : .failed(failure)
                         continue
@@ -437,10 +503,17 @@ final class SyncEngine: ObservableObject {
                 for id in nodes {
                     if cancelled { break }
                     states[id] = .running
-                    add("▶ \(id)\(isDry ? "  [DRY RUN]" : "")", .info)
-                    let result = await exec(rsync, rsyncArgs(r, host: id, source: source), env: environment(for: id))
+                    let sameHost = r.sourceRemote && id == r.sourceHost
+                    add("▶ \(id)\(sameHost ? "  [SAME NODE]" : "")\(isDry ? "  [DRY RUN]" : "")", .info)
+                    let result: CommandResult
+                    if sameHost {
+                        result = await exec("/usr/bin/ssh", sameHostArgs(r, host: id), env: environment(for: id))
+                    } else {
+                        result = await exec(rsync, rsyncArgs(r, host: id, source: source), env: environment(for: id))
+                    }
                     if cancelled { break }
-                    if let failure = result.failure(for: r, remote: .destination, host: id) {
+                    if let failure = result.failure(for: r, host: id, ssh: .destination,
+                                                    readsOrigin: sameHost || !r.sourceRemote, writesDestination: true) {
                         failedNodes[id] = failure
                         firstFailure = firstFailure ?? failure
                         add("✘ \(r.title) · \(failure.summary)", .err)
@@ -469,7 +542,7 @@ final class SyncEngine: ObservableObject {
         }
         add("⇣ PULL \(r.sourceHost):\(r.source.trimmed) → local staging (always real, even in dry run)", .info)
         let result = await exec(rsync, pullArgs(r), env: environment(for: r.sourceHost))
-        let failure = result.failure(for: r, remote: .origin, host: r.sourceHost)
+        let failure = result.failure(for: r, host: r.sourceHost, ssh: .origin, readsOrigin: true, writesDestination: false)
         if let failure, !cancelled { add("✘ \(r.title) · \(failure.summary)", .err) }
         return failure
     }

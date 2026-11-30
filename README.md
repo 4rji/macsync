@@ -6,7 +6,8 @@ MacSync is a macOS app for syncing files and folders over SSH with `rsync`. It l
 
 - Push a local file or folder to multiple SSH hosts.
 - Pull files from a remote host to a local folder.
-- Copy files between remote hosts by staging them on your Mac.
+- Copy files between two local folders, such as a project folder and an external drive.
+- Copy files between remote hosts by staging them on your Mac. When the origin and destination are on the same host, `rsync` runs on that host and nothing passes through your Mac.
 - Check SSH reachability and review transfer progress and errors in the console.
 - Use your existing SSH keys or save a host password or key passphrase in the macOS login Keychain.
 
@@ -40,6 +41,6 @@ The script builds and ad hoc signs `build/MacSync.app`. To keep it in your Appli
 ## Run your first sync
 
 1. Add the hosts you want to use to `~/.ssh/config` and open MacSync. The **Nodes** tab lists the host aliases and their reachability.
-2. In **Routes**, create a route and set its source, destination path, and destination hosts or local folder.
-3. Select the route, enable **Dry Run**, and click **Sync Selected** to preview changes at the destination. For remote-to-remote routes, MacSync still downloads the source into local staging during a dry run.
+2. In **Routes**, create a route. Choose **Local** or **Remote** for the origin and for the destination, then set the source path and either a local destination folder or the destination hosts and path.
+3. Select the route, enable **Dry Run**, and click **Sync Selected** to preview changes at the destination. For remote-to-remote routes between different hosts, MacSync still downloads the source into local staging during a dry run.
 4. Review the console, turn off **Dry Run**, and click **Sync Selected** again. Enable **--DELETE** only when you want to remove destination files that are absent from the source.
